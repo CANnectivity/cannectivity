@@ -98,6 +98,12 @@ config CANNECTIVITY_LED_EVENT_MSGQ_SIZE
 	help
 	  Number of per-channel LED events that can be queued for the finite-state machine.
 
+config CANNECTIVITY_LED_BOOT_ANIMATION
+	bool "LED boot animation"
+	help
+	  Alternate the TX and RX activity LEDs of each channel for 600 ms after power-up, so the
+	  user sees that the adapter has started.
+
 endif # CANNECTIVITY_LED
 
 config CANNECTIVITY_TIMESTAMP

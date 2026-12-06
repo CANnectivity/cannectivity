@@ -19,6 +19,7 @@ LOG_MODULE_REGISTER(led, CONFIG_CANNECTIVITY_LOG_LEVEL);
 #define LED_TICK_MS        50U
 #define LED_TICKS_ACTIVITY 2U
 #define LED_TICKS_IDENTIFY 20U
+#define LED_TICKS_BOOT     12U
 
 /* LED finite-state machine states */
 enum led_state {
@@ -26,6 +27,7 @@ enum led_state {
 	LED_STATE_NORMAL_STARTED,
 	LED_STATE_NORMAL_STOPPED,
 	LED_STATE_IDENTIFY,
+	LED_STATE_BOOT_ANIMATION,
 };
 
 /* LED finite-state machine events */
@@ -383,6 +385,67 @@ static enum smf_state_result led_state_identify_run(void *obj)
 	return SMF_EVENT_HANDLED;
 }
 
+#ifdef CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION
+/* Boot animation: one activity LED on, the other off */
+static void led_boot_set(struct led_ctx *lctx, bool tx)
+{
+	struct led_dt_spec *on = &lctx->activity_led[tx ? LED_ACTIVITY_TX : LED_ACTIVITY_RX];
+	struct led_dt_spec *off = &lctx->activity_led[tx ? LED_ACTIVITY_RX : LED_ACTIVITY_TX];
+
+	if (off->dev != NULL) {
+		(void)led_off_dt(off);
+	}
+
+	if (on->dev != NULL) {
+		(void)led_on_dt(on);
+	}
+}
+
+static void led_state_boot_entry(void *obj)
+{
+	struct led_ctx *lctx = obj;
+
+	lctx->identify_ticks = 0;
+	led_boot_set(lctx, true);
+}
+
+static enum smf_state_result led_state_boot_run(void *obj)
+{
+	struct led_ctx *lctx = obj;
+
+	switch (lctx->event) {
+	case LED_EVENT_TICK:
+		lctx->identify_ticks++;
+
+		if (lctx->identify_ticks >= LED_TICKS_BOOT) {
+			/* LED_STATE_NORMAL_STOPPED turns the LEDs off, or goes on to STARTED */
+			smf_set_state(SMF_CTX(lctx), &led_states[LED_STATE_NORMAL]);
+		} else if ((lctx->identify_ticks % 3U) == 0U) {
+			/* Alternate TX and RX activity LEDs every 3 ticks */
+			led_boot_set(lctx, (lctx->identify_ticks % 6U) == 0U);
+		}
+		break;
+	/* Keep the channel state while the animation runs */
+	case LED_EVENT_CHANNEL_STARTED:
+		lctx->started = true;
+		break;
+	case LED_EVENT_CHANNEL_STOPPED:
+		lctx->started = false;
+		break;
+	case LED_EVENT_CHANNEL_ERROR_ON:
+		lctx->error = true;
+		break;
+	case LED_EVENT_CHANNEL_ERROR_OFF:
+		lctx->error = false;
+		break;
+	default:
+		break;
+	}
+
+	return SMF_EVENT_HANDLED;
+}
+#endif /* CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION */
+
 /* clang-format off */
 static const struct smf_state led_states[] = {
 	[LED_STATE_NORMAL] = SMF_CREATE_STATE(NULL,
@@ -405,6 +468,13 @@ static const struct smf_state led_states[] = {
 						NULL,
 						NULL,
 						NULL),
+#ifdef CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION
+	[LED_STATE_BOOT_ANIMATION] = SMF_CREATE_STATE(led_state_boot_entry,
+						      led_state_boot_run,
+						      NULL,
+						      NULL,
+						      NULL),
+#endif /* CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION */
 };
 /* clang-format on */
 
@@ -580,7 +650,11 @@ int cannectivity_led_init(void)
 			return err;
 		}
 
+#ifdef CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION
+		smf_set_initial(SMF_CTX(lctx), &led_states[LED_STATE_BOOT_ANIMATION]);
+#else /* CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION */
 		smf_set_initial(SMF_CTX(lctx), &led_states[LED_STATE_NORMAL]);
+#endif /* !CONFIG_CANNECTIVITY_LED_BOOT_ANIMATION */
 	}
 
 	k_timer_start(&led_tick_timer, K_MSEC(LED_TICK_MS), K_MSEC(LED_TICK_MS));
