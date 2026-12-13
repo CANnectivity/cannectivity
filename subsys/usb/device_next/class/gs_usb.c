@@ -61,6 +61,11 @@ struct gs_usb_channel_data {
 	uint16_t ch;
 	bool started;
 	bool busoff;
+	/* TX host frames waiting for a free CAN controller TX buffer (TX thread only) */
+	sys_slist_t tx_pending;
+	size_t tx_pending_count;
+	/* Set on channel reset: drop the pending TX host frames */
+	atomic_t tx_flush;
 };
 
 struct gs_usb_data {
@@ -86,6 +91,8 @@ struct gs_usb_data {
 	struct k_thread rx_thread;
 
 	struct k_fifo tx_fifo;
+	/* Raised when a CAN TX buffer is freed or a channel is reset */
+	struct k_poll_signal tx_signal;
 	struct k_thread tx_thread;
 
 	K_KERNEL_STACK_MEMBER(rx_stack, CONFIG_USBD_GS_USB_RX_THREAD_STACK_SIZE);
@@ -1345,98 +1352,207 @@ static void gs_usb_can_tx_callback(const struct device *can_dev, int error, void
 	LOG_DBG("TX done");
 
 	k_fifo_put(&data->rx_fifo, buf);
+
+	/* A CAN TX buffer is free again: let the TX thread send pending frames */
+	k_poll_signal_raise(&data->tx_signal, 0);
+}
+
+/*
+ * Send a TX host frame to the CAN controller without waiting.
+ *
+ * Returns 0 if the frame was handed to the CAN controller (or dropped because it is invalid or
+ * the CAN controller rejected it), or -EAGAIN if the CAN controller has no free TX buffer. In
+ * the latter case the host frame in buf is left unchanged, so it can be sent again later.
+ */
+static int gs_usb_tx_send(const struct device *dev, struct gs_usb_channel_data *channel,
+			  struct net_buf *buf)
+{
+	const struct gs_usb_config *config = dev->config;
+	struct gs_usb_host_frame_hdr hdr;
+	struct can_frame frame = {0};
+	uintptr_t pchannel;
+	uint32_t can_id;
+	uint8_t len = 0U;
+	uint8_t ep;
+	int err;
+
+	/* Header was validated in gs_usb_tx_queue() */
+	memcpy(&hdr, buf->data, sizeof(hdr));
+
+	can_id = sys_le32_to_cpu(hdr.can_id);
+	if ((can_id & GS_USB_CAN_ID_FLAG_IDE) != 0U) {
+		frame.flags |= CAN_FRAME_IDE;
+		frame.id = can_id & CAN_EXT_ID_MASK;
+	} else {
+		frame.id = can_id & CAN_STD_ID_MASK;
+	}
+
+	if (IS_ENABLED(CONFIG_CAN_FD_MODE)) {
+		if ((hdr.flags & GS_USB_CAN_FLAG_FD) != 0U) {
+			frame.flags |= CAN_FRAME_FDF;
+		}
+
+		if ((hdr.flags & GS_USB_CAN_FLAG_BRS) != 0U) {
+			frame.flags |= CAN_FRAME_BRS;
+		}
+	}
+
+	frame.dlc = hdr.can_dlc;
+
+	if ((can_id & GS_USB_CAN_ID_FLAG_RTR) != 0U) {
+		frame.flags |= CAN_FRAME_RTR;
+	} else if (hdr.can_dlc != 0U) {
+		len = can_dlc_to_bytes(frame.dlc);
+		if (len > buf->len - sizeof(hdr)) {
+			LOG_ERR("TX host frame DLC exceeds buffer length (%d > %d)", len,
+				buf->len - sizeof(hdr));
+			net_buf_unref(buf);
+			return 0;
+		}
+
+		memcpy(&frame.data, buf->data + sizeof(hdr), len);
+	}
+
+	ep = gs_usb_get_bulk_in_ep_addr(config->c_data);
+	gs_usb_fill_echo_frame_hdr(buf, sys_le32_to_cpu(hdr.echo_id), hdr.channel, hdr.flags, ep);
+
+	pchannel = POINTER_TO_UINT(channel);
+	net_buf_add_mem(buf, &pchannel, sizeof(pchannel));
+
+	err = can_send(channel->dev, &frame, K_NO_WAIT, gs_usb_can_tx_callback, buf);
+	if (err == -EAGAIN) {
+		/* No free TX buffer: restore the host frame for a later attempt */
+		net_buf_reset(buf);
+		net_buf_add_mem(buf, &hdr, sizeof(hdr));
+		net_buf_add_mem(buf, frame.data, len);
+		return -EAGAIN;
+	}
+
+	if (err != 0) {
+		/* There is no way to report a dropped frame to the host driver */
+		LOG_ERR("failed to enqueue CAN frame for TX (err %d)", err);
+		net_buf_unref(buf);
+	}
+
+	return 0;
+}
+
+/* Drop the pending TX host frames of a channel that was reset */
+static void gs_usb_tx_flush(struct gs_usb_channel_data *channel)
+{
+	sys_snode_t *node;
+
+	if (!atomic_cas(&channel->tx_flush, 1, 0)) {
+		return;
+	}
+
+	while ((node = sys_slist_get(&channel->tx_pending)) != NULL) {
+		net_buf_unref(CONTAINER_OF(node, struct net_buf, node));
+	}
+
+	channel->tx_pending_count = 0U;
+}
+
+/* Send pending TX host frames, in order, while the CAN controller has free TX buffers */
+static void gs_usb_tx_send_pending(const struct device *dev, struct gs_usb_channel_data *channel)
+{
+	sys_snode_t *node;
+
+	gs_usb_tx_flush(channel);
+
+	while ((node = sys_slist_peek_head(&channel->tx_pending)) != NULL) {
+		if (gs_usb_tx_send(dev, channel, CONTAINER_OF(node, struct net_buf, node)) ==
+		    -EAGAIN) {
+			break;
+		}
+
+		(void)sys_slist_get(&channel->tx_pending);
+		channel->tx_pending_count--;
+	}
+}
+
+/* Validate a new TX host frame, then send it or queue it on its channel */
+static void gs_usb_tx_queue(const struct device *dev, struct net_buf *buf)
+{
+	struct gs_usb_data *data = dev->data;
+	struct gs_usb_channel_data *channel;
+	struct gs_usb_host_frame_hdr *hdr;
+
+	LOG_HEXDUMP_DBG(buf->data, buf->len, "TX host frame");
+
+	if (buf->len < sizeof(*hdr)) {
+		LOG_ERR("TX host frame contains no header (%d < %d)", buf->len, sizeof(*hdr));
+		net_buf_unref(buf);
+		return;
+	}
+
+	hdr = (struct gs_usb_host_frame_hdr *)buf->data;
+
+	if (hdr->channel >= data->nchannels) {
+		LOG_ERR("TX host frame for non-existing channel %u", hdr->channel);
+		net_buf_unref(buf);
+		return;
+	}
+
+	channel = &data->channels[hdr->channel];
+	gs_usb_tx_flush(channel);
+
+	if (!channel->started) {
+		LOG_ERR("channel %u not started, ignoring TX host frame", hdr->channel);
+		net_buf_unref(buf);
+		return;
+	}
+
+	/* Keep the frame order: never overtake frames already waiting on this channel */
+	if (sys_slist_is_empty(&channel->tx_pending) &&
+	    gs_usb_tx_send(dev, channel, buf) != -EAGAIN) {
+		return;
+	}
+
+	/*
+	 * The CAN controller has no free TX buffer (e.g. no ACK on the bus). Wait for one without
+	 * blocking the TX thread, which is shared by all channels. The host limits the frames in
+	 * flight per channel, so the queue only overflows if the host does not.
+	 */
+	if (channel->tx_pending_count >= CONFIG_USBD_GS_USB_TX_QUEUE_SIZE) {
+		LOG_ERR("TX queue of channel %u full, dropping TX host frame", hdr->channel);
+		net_buf_unref(buf);
+		return;
+	}
+
+	sys_slist_append(&channel->tx_pending, &buf->node);
+	channel->tx_pending_count++;
 }
 
 static void gs_usb_tx_thread(void *p1, void *p2, void *p3)
 {
 	const struct device *dev = p1;
-	const struct gs_usb_config *config = dev->config;
 	struct gs_usb_data *data = dev->data;
-	struct gs_usb_channel_data *channel;
-	struct gs_usb_host_frame_hdr *hdr;
-	struct can_frame frame;
+	struct k_poll_event events[] = {
+		K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_FIFO_DATA_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY,
+					 &data->tx_fifo),
+		K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY,
+					 &data->tx_signal),
+	};
 	struct net_buf *buf;
-	uintptr_t pchannel;
-	uint32_t can_id;
-	uint8_t ep;
-	int err;
 
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
 	while (true) {
-		memset(&frame, 0, sizeof(frame));
-		buf = k_fifo_get(&data->tx_fifo, K_FOREVER);
+		(void)k_poll(events, ARRAY_SIZE(events), K_FOREVER);
 
-		LOG_HEXDUMP_DBG(buf->data, buf->len, "TX host frame");
+		events[0].state = K_POLL_STATE_NOT_READY;
+		events[1].state = K_POLL_STATE_NOT_READY;
+		k_poll_signal_reset(&data->tx_signal);
 
-		if (buf->len < sizeof(*hdr)) {
-			LOG_ERR("TX host frame contains no header (%d < %d)", buf->len,
-				sizeof(*hdr));
-			net_buf_unref(buf);
-			continue;
+		/* Frames waiting for a free CAN TX buffer go first */
+		for (size_t i = 0; i < data->nchannels; i++) {
+			gs_usb_tx_send_pending(dev, &data->channels[i]);
 		}
 
-		hdr = net_buf_pull_mem(buf, sizeof(*hdr));
-
-		if (hdr->channel >= data->nchannels) {
-			LOG_ERR("TX host frame for non-existing channel %u", hdr->channel);
-			net_buf_unref(buf);
-			continue;
-		}
-
-		channel = &data->channels[hdr->channel];
-		if (!channel->started) {
-			LOG_ERR("channel %u not started, ignoring TX host frame", hdr->channel);
-			net_buf_unref(buf);
-			continue;
-		}
-
-		can_id = sys_le32_to_cpu(hdr->can_id);
-		if ((can_id & GS_USB_CAN_ID_FLAG_IDE) != 0U) {
-			frame.flags |= CAN_FRAME_IDE;
-			frame.id = can_id & CAN_EXT_ID_MASK;
-		} else {
-			frame.id = can_id & CAN_STD_ID_MASK;
-		}
-
-		if (IS_ENABLED(CONFIG_CAN_FD_MODE)) {
-			if ((hdr->flags & GS_USB_CAN_FLAG_FD) != 0U) {
-				frame.flags |= CAN_FRAME_FDF;
-			}
-
-			if ((hdr->flags & GS_USB_CAN_FLAG_BRS) != 0U) {
-				frame.flags |= CAN_FRAME_BRS;
-			}
-		}
-
-		frame.dlc = hdr->can_dlc;
-
-		if ((can_id & GS_USB_CAN_ID_FLAG_RTR) != 0U) {
-			frame.flags |= CAN_FRAME_RTR;
-		} else if (hdr->can_dlc != 0U) {
-			if (can_dlc_to_bytes(frame.dlc) > buf->len) {
-				LOG_ERR("TX host frame DLC exceeds buffer length (%d > %d)",
-					can_dlc_to_bytes(frame.dlc), buf->len);
-				net_buf_unref(buf);
-				continue;
-			}
-
-			memcpy(&frame.data, buf->data, can_dlc_to_bytes(frame.dlc));
-		}
-
-		ep = gs_usb_get_bulk_in_ep_addr(config->c_data);
-		gs_usb_fill_echo_frame_hdr(buf, sys_le32_to_cpu(hdr->echo_id), hdr->channel,
-					   hdr->flags, ep);
-
-		pchannel = POINTER_TO_UINT(channel);
-		net_buf_add_mem(buf, &pchannel, sizeof(pchannel));
-
-		err = can_send(channel->dev, &frame, K_FOREVER, gs_usb_can_tx_callback, buf);
-		if (err != 0) {
-			/* There is no way to report a dropped frame to the host driver */
-			LOG_ERR("failed to enqueue CAN frame for TX (err %d)", err);
-			net_buf_unref(buf);
+		while ((buf = k_fifo_get(&data->tx_fifo, K_NO_WAIT)) != NULL) {
+			gs_usb_tx_queue(dev, buf);
 		}
 	}
 }
@@ -1625,6 +1741,10 @@ static int gs_usb_reset_channel(const struct device *dev, uint16_t ch)
 	channel->busoff = false;
 	k_sem_reset(&channel->rx_overflows);
 
+	/* The TX thread drops the frames still waiting on this channel */
+	atomic_set(&channel->tx_flush, 1);
+	k_poll_signal_raise(&data->tx_signal, 0);
+
 	err = can_stop(channel->dev);
 	if (err != 0 && err != -EALREADY) {
 		LOG_ERR("failed to stop channel %u (err %d)", ch, err);
@@ -1654,6 +1774,7 @@ static int gs_usb_register_channel(struct gs_usb_channel_data *channel, uint16_t
 	int i;
 
 	k_sem_init(&channel->rx_overflows, 0U, K_SEM_MAX_LIMIT);
+	sys_slist_init(&channel->tx_pending);
 
 	if (!device_is_ready(can_dev)) {
 		LOG_ERR("channel %d CAN device not ready", ch);
@@ -1752,6 +1873,7 @@ static int gs_usb_preinit(const struct device *dev)
 	k_work_init(&data->out_work, gs_usb_out_work_handler);
 	k_fifo_init(&data->rx_fifo);
 	k_fifo_init(&data->tx_fifo);
+	k_poll_signal_init(&data->tx_signal);
 
 	k_thread_create(&data->rx_thread, data->rx_stack, K_KERNEL_STACK_SIZEOF(data->rx_stack),
 			gs_usb_rx_thread, (void *)dev, NULL, NULL,

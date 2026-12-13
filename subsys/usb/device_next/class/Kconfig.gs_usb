@@ -8,6 +8,7 @@ config USBD_GS_USB
 	depends on DT_HAS_GS_USB_ENABLED
 	select NET_BUF
 	select CAN
+	select POLL
 	imply CAN_ACCEPT_RTR
 	help
 	  Geschwister Schneider USB/CAN (gs_usb) device class support.
@@ -35,6 +36,17 @@ config USBD_GS_USB_POOL_SIZE
 	  Size of the pool used for allocating Geschwister Schneider USB/CAN (gs_usb) host
 	  frames. The pool is used for both RX and TX, and shared between all channels of a given
 	  gs_usb instance.
+
+config USBD_GS_USB_TX_QUEUE_SIZE
+	int "TX queue size per channel"
+	default 10
+	range 0 $(UINT32_MAX)
+	help
+	  Maximum number of TX host frames per channel waiting for a free CAN controller TX
+	  buffer. Frames wait in this queue instead of blocking the TX thread, which is shared
+	  between all channels, so a channel that cannot transmit (e.g. no ACK on the CAN bus)
+	  does not block TX on the other channels. The Linux gs_usb driver has at most 10 frames
+	  per channel in flight. Frames exceeding this queue are dropped.
 
 config USBD_GS_USB_IDENTIFICATION
 	bool "Enable support for CAN channel identification"
