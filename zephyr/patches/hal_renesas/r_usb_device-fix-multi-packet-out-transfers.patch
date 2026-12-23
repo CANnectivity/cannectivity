@@ -1,0 +1,13 @@
+diff --git a/drivers/ra/fsp/src/r_usb_device/r_usb_device.c b/drivers/ra/fsp/src/r_usb_device/r_usb_device.c
+--- a/drivers/ra/fsp/src/r_usb_device/r_usb_device.c
++++ b/drivers/ra/fsp/src/r_usb_device/r_usb_device.c
+@@ -1064,5 +1064,8 @@ static inline bool pipe_xfer_out (usbd_instance_ctrl_t * const p_ctrl, uint8_t n
+     }
+
+-    *d0fifoctr = R_USB_D0FIFOCTR_BCLR_Msk;
++    if (len < mps)
++    {
++        *d0fifoctr = R_USB_D0FIFOCTR_BCLR_Msk;
++    }
+
+     *d0fifosel = 0;

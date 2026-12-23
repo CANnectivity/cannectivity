@@ -16,6 +16,7 @@ manifest:
           - cmsis_6
           - hal_atmel
           - hal_nxp
+          - hal_renesas
           - hal_stm32
           - mcuboot
           - net-tools
