@@ -13,6 +13,7 @@ fi
 
 CANNECTIVITY_SCRIPTS_DIR=$(dirname $(realpath $0))
 NET_TOOLS_DIR=$(west list -f '{abspath}' net-tools)
+DEFAULT_GROUP=$(id -gn)
 
 echo "Zephyr:    $ZEPHYR_DIR"
 echo "net-tools: $NET_TOOLS_DIR"
@@ -44,7 +45,7 @@ cleanup() {
 trap cleanup EXIT SIGINT
 
 echo "Bringing up network for USB/IP"
-sudo $NET_TOOLS_DIR/net-setup.sh up
+sudo $NET_TOOLS_DIR/net-setup.sh up group $DEFAULT_GROUP
 
 for i in `seq 0 2`; do
     vcan="cannectivity$i"
