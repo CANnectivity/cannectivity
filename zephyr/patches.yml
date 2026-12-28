@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Joao Carlos Bastos Portela
+#
+# SPDX-License-Identifier: Apache-2.0
+
+patches:
+  - path: hal_renesas/r_usb_device-fix-multi-packet-out-transfers.patch
+    sha256sum: 9136334f124e79d985d074d5b40489b5591fc654b2b526d162e6451786e37d85
+    module: hal_renesas
+    author: Joao Portela
+    email: joao.portela@pt.bosch.com
+    date: 2026-12-23
+    upstreamable: true
+    merge-pr: https://github.com/zephyrproject-rtos/hal_renesas/pull/260
+    merge-status: false
+    comments: |
+      Only clear the D0FIFO buffer after a short packet in pipe_xfer_out(). Clearing it after every
+      max-packet-size packet discards subsequent packets of multi-packet USB OUT transfers on RA
+      USBFS devices (e.g. ek_ra4l1). Drop this patch once the upstream PR is merged and the
+      hal_renesas revision in Zephyr's west.yml includes it.

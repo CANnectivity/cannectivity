@@ -112,6 +112,18 @@ manifest:
       path: custom/cannectivity # adjust the path as needed
 ```
 
+Some boards require patches to Zephyr modules, which are listed in
+[zephyr/patches.yml](zephyr/patches.yml) (e.g. a Renesas HAL fix for USB OUT transfers needed by
+`ek_ra4l1`). Apply them using [`west
+patch`](https://docs.zephyrproject.org/latest/develop/west/zephyr-cmds.html#working-with-patches-west-patch)
+after running `west update`:
+
+```shell
+west patch apply
+```
+
+When using CANnectivity as a Zephyr module, run `west patch --src-module cannectivity apply` instead.
+
 ### Building and Running
 
 After setting up a workspace, build the CANnectivity firmware in its default configuration for your
