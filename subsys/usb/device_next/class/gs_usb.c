@@ -1275,15 +1275,17 @@ static void gs_usb_rx_thread(void *p1, void *p2, void *p3)
 
 		LOG_HEXDUMP_DBG(buf->data, buf->len, "RX host frame");
 
+		/* Keep the next IN transfers queued, so the USB host never has to wait for them */
+		k_sem_take(&data->in_sem, K_FOREVER);
+
 		err = usbd_ep_enqueue(config->c_data, buf);
 		if (err != 0) {
 			bi = udc_get_buf_info(buf);
 			LOG_ERR("failed to enqueue buffer for ep 0x%02x (err %d)", bi->ep, err);
 			net_buf_unref(buf);
+			k_sem_give(&data->in_sem);
 			continue;
 		}
-
-		k_sem_take(&data->in_sem, K_FOREVER);
 
 		if ((can_id & GS_USB_CAN_ID_FLAG_ERR) != 0U) {
 			/* Only indicate actual RX/TX activity, not error frames */
@@ -1455,6 +1457,10 @@ static int gs_usb_request(struct usbd_class_data *const c_data, struct net_buf *
 			LOG_ERR("request failed for ep 0x%02x (err %d)", bi->ep, err);
 		}
 
+		if (bi->ep == gs_usb_get_bulk_in_ep_addr(c_data)) {
+			k_sem_give(&data->in_sem);
+		}
+
 		net_buf_unref(buf);
 		return 0;
 	}
@@ -1554,8 +1560,6 @@ static void gs_usb_disable(struct usbd_class_data *const c_data)
 
 	atomic_clear(&data->out_pending);
 	(void)k_work_cancel(&data->out_work);
-
-	k_sem_reset(&data->in_sem);
 
 	LOG_DBG("disabled");
 }
@@ -1748,7 +1752,7 @@ static int gs_usb_preinit(const struct device *dev)
 
 	data->dev = dev;
 
-	k_sem_init(&data->in_sem, 0, 1);
+	k_sem_init(&data->in_sem, CONFIG_USBD_GS_USB_IN_TRANSFERS, CONFIG_USBD_GS_USB_IN_TRANSFERS);
 	k_work_init(&data->out_work, gs_usb_out_work_handler);
 	k_fifo_init(&data->rx_fifo);
 	k_fifo_init(&data->tx_fifo);
