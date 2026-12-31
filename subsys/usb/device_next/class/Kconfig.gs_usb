@@ -44,6 +44,16 @@ config USBD_GS_USB_IN_TRANSFERS
 	  Number of host frames handed to the USB device controller driver at the same time. With
 	  more than one, the next frame is ready as soon as the host has fetched the previous one.
 
+config USBD_GS_USB_OUT_TRANSFERS
+	int "Queued USB OUT transfers"
+	default 1
+	range 1 16
+	help
+	  Number of buffers ready to receive host frames for each OUT endpoint. With more than one,
+	  the USB host can send the next frame while the previous one is handed to the TX thread.
+	  This makes sending long CAN FD frames faster. The buffers are taken from the pool, see
+	  USBD_GS_USB_POOL_SIZE.
+
 config USBD_GS_USB_IDENTIFICATION
 	bool "Enable support for CAN channel identification"
 	help
