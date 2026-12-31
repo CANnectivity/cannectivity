@@ -72,10 +72,10 @@ config USBD_GS_USB_RX_THREAD_PRIO
 	  Priority level for the internal RX thread.
 
 config USBD_GS_USB_TX_THREAD_STACK_SIZE
-	int "Stack size for the TX thread"
+	int "Stack size for the TX threads"
 	default 1024
 	help
-	  Size of the stack used for the internal TX thread.
+	  Size of the stack used for each internal TX thread. Each channel has its own TX thread.
 
 config USBD_GS_USB_TX_THREAD_PRIO
 	int "Priority for the TX thread"

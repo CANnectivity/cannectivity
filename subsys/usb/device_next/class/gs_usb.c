@@ -61,6 +61,12 @@ struct gs_usb_channel_data {
 	uint16_t ch;
 	bool started;
 	bool busoff;
+
+	/* Each channel has its own TX thread, so a channel that cannot send blocks no other */
+	struct k_fifo tx_fifo;
+	struct k_thread tx_thread;
+
+	K_KERNEL_STACK_MEMBER(tx_stack, CONFIG_USBD_GS_USB_TX_THREAD_STACK_SIZE);
 };
 
 struct gs_usb_data {
@@ -85,11 +91,7 @@ struct gs_usb_data {
 	struct k_fifo rx_fifo;
 	struct k_thread rx_thread;
 
-	struct k_fifo tx_fifo;
-	struct k_thread tx_thread;
-
 	K_KERNEL_STACK_MEMBER(rx_stack, CONFIG_USBD_GS_USB_RX_THREAD_STACK_SIZE);
-	K_KERNEL_STACK_MEMBER(tx_stack, CONFIG_USBD_GS_USB_TX_THREAD_STACK_SIZE);
 };
 
 static int gs_usb_reset_channel(const struct device *dev, uint16_t ch);
@@ -1347,12 +1349,33 @@ static void gs_usb_can_tx_callback(const struct device *can_dev, int error, void
 	k_fifo_put(&data->rx_fifo, buf);
 }
 
+/* Hand a host frame to the TX thread of its channel */
+static void gs_usb_tx_dispatch(struct gs_usb_data *data, struct net_buf *buf)
+{
+	const struct gs_usb_host_frame_hdr *hdr = (const struct gs_usb_host_frame_hdr *)buf->data;
+
+	LOG_HEXDUMP_DBG(buf->data, buf->len, "TX host frame");
+
+	if (buf->len < sizeof(*hdr)) {
+		LOG_ERR("TX host frame contains no header (%d < %d)", buf->len, sizeof(*hdr));
+		net_buf_unref(buf);
+		return;
+	}
+
+	if (hdr->channel >= data->nchannels) {
+		LOG_ERR("TX host frame for non-existing channel %u", hdr->channel);
+		net_buf_unref(buf);
+		return;
+	}
+
+	k_fifo_put(&data->channels[hdr->channel].tx_fifo, buf);
+}
+
 static void gs_usb_tx_thread(void *p1, void *p2, void *p3)
 {
 	const struct device *dev = p1;
 	const struct gs_usb_config *config = dev->config;
-	struct gs_usb_data *data = dev->data;
-	struct gs_usb_channel_data *channel;
+	struct gs_usb_channel_data *channel = p2;
 	struct gs_usb_host_frame_hdr *hdr;
 	struct can_frame frame;
 	struct net_buf *buf;
@@ -1361,31 +1384,15 @@ static void gs_usb_tx_thread(void *p1, void *p2, void *p3)
 	uint8_t ep;
 	int err;
 
-	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
 	while (true) {
 		memset(&frame, 0, sizeof(frame));
-		buf = k_fifo_get(&data->tx_fifo, K_FOREVER);
+		buf = k_fifo_get(&channel->tx_fifo, K_FOREVER);
 
-		LOG_HEXDUMP_DBG(buf->data, buf->len, "TX host frame");
-
-		if (buf->len < sizeof(*hdr)) {
-			LOG_ERR("TX host frame contains no header (%d < %d)", buf->len,
-				sizeof(*hdr));
-			net_buf_unref(buf);
-			continue;
-		}
-
+		/* Length and channel were checked in gs_usb_tx_dispatch() */
 		hdr = net_buf_pull_mem(buf, sizeof(*hdr));
 
-		if (hdr->channel >= data->nchannels) {
-			LOG_ERR("TX host frame for non-existing channel %u", hdr->channel);
-			net_buf_unref(buf);
-			continue;
-		}
-
-		channel = &data->channels[hdr->channel];
 		if (!channel->started) {
 			LOG_ERR("channel %u not started, ignoring TX host frame", hdr->channel);
 			net_buf_unref(buf);
@@ -1473,7 +1480,7 @@ static int gs_usb_request(struct usbd_class_data *const c_data, struct net_buf *
 			return 0;
 		}
 
-		k_fifo_put(&data->tx_fifo, buf);
+		gs_usb_tx_dispatch(data, buf);
 
 		ret = gs_usb_out_start(c_data, bi->ep);
 		if (ret != 0) {
@@ -1751,17 +1758,20 @@ static int gs_usb_preinit(const struct device *dev)
 	k_sem_init(&data->in_sem, 0, 1);
 	k_work_init(&data->out_work, gs_usb_out_work_handler);
 	k_fifo_init(&data->rx_fifo);
-	k_fifo_init(&data->tx_fifo);
 
 	k_thread_create(&data->rx_thread, data->rx_stack, K_KERNEL_STACK_SIZEOF(data->rx_stack),
 			gs_usb_rx_thread, (void *)dev, NULL, NULL,
 			CONFIG_USBD_GS_USB_RX_THREAD_PRIO, 0, K_NO_WAIT);
 	k_thread_name_set(&data->rx_thread, "gs_usb_rx");
 
-	k_thread_create(&data->tx_thread, data->tx_stack, K_KERNEL_STACK_SIZEOF(data->tx_stack),
-			gs_usb_tx_thread, (void *)dev, NULL, NULL,
-			CONFIG_USBD_GS_USB_TX_THREAD_PRIO, 0, K_NO_WAIT);
-	k_thread_name_set(&data->tx_thread, "gs_usb_tx");
+	ARRAY_FOR_EACH_PTR(data->channels, channel) {
+		k_fifo_init(&channel->tx_fifo);
+		k_thread_create(&channel->tx_thread, channel->tx_stack,
+				K_KERNEL_STACK_SIZEOF(channel->tx_stack), gs_usb_tx_thread,
+				(void *)dev, channel, NULL, CONFIG_USBD_GS_USB_TX_THREAD_PRIO, 0,
+				K_NO_WAIT);
+		k_thread_name_set(&channel->tx_thread, "gs_usb_tx");
+	}
 
 	return 0;
 }
