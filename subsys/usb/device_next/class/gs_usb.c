@@ -75,6 +75,8 @@ struct gs_usb_data {
 	atomic_t state;
 	/* OUT eps (by address) to restart once a buffer is free */
 	atomic_t out_pending;
+	/* Transfers queued in the USB device controller driver, by OUT ep number */
+	atomic_t out_queued[16];
 	struct k_work out_work;
 #ifdef CONFIG_USBD_GS_USB_TIMESTAMP_SOF
 	uint32_t timestamp;
@@ -990,11 +992,13 @@ static void gs_usb_fill_echo_frame_hdr(struct net_buf *buf, uint32_t echo_id, ui
 	bi->ep = ep;
 }
 
+/* Hand OUT buffers to the USB device controller driver until enough of them are queued */
 static int gs_usb_out_start(struct usbd_class_data *const c_data, uint8_t ep)
 {
 	const struct device *dev = usbd_class_get_private(c_data);
 	const struct gs_usb_config *config = dev->config;
 	struct gs_usb_data *data = dev->data;
+	atomic_t *queued = &data->out_queued[USB_EP_GET_IDX(ep)];
 	struct net_buf *buf;
 	int ret;
 
@@ -1003,32 +1007,37 @@ static int gs_usb_out_start(struct usbd_class_data *const c_data, uint8_t ep)
 		return -EPERM;
 	}
 
-	buf = gs_usb_buf_alloc(config, ep);
-	if (buf == NULL) {
-		/*
-		 * Restart once a buffer is freed. Flag first, then try again:
-		 * a buffer freed in between is not missed. Whoever clears the
-		 * flag restarts the transfer, here or in the work handler.
-		 */
-		atomic_set_bit(&data->out_pending, ep);
+	while (true) {
+		if (atomic_inc(queued) >= CONFIG_USBD_GS_USB_OUT_TRANSFERS) {
+			atomic_dec(queued);
+			return 0;
+		}
+
 		buf = gs_usb_buf_alloc(config, ep);
 		if (buf == NULL) {
-			return 0;
+			/*
+			 * Restart once a buffer is freed. Flag first, then try again: a buffer
+			 * freed in between is not missed. If the work handler clears the flag
+			 * first, it only finds enough transfers queued.
+			 */
+			atomic_set_bit(&data->out_pending, ep);
+			buf = gs_usb_buf_alloc(config, ep);
+			if (buf == NULL) {
+				atomic_dec(queued);
+				return 0;
+			}
+
+			(void)atomic_test_and_clear_bit(&data->out_pending, ep);
 		}
 
-		if (!atomic_test_and_clear_bit(&data->out_pending, ep)) {
+		ret = usbd_ep_enqueue(c_data, buf);
+		if (ret != 0) {
+			LOG_ERR("failed to enqueue buffer for OUT ep 0x%02x (err %d)", ep, ret);
 			net_buf_unref(buf);
-			return 0;
+			atomic_dec(queued);
+			return ret;
 		}
 	}
-
-	ret = usbd_ep_enqueue(c_data, buf);
-	if (ret != 0) {
-		LOG_ERR("failed to enqueue buffer for OUT ep 0x%02x (err %d)", ep, ret);
-		net_buf_unref(buf);
-	}
-
-	return  ret;
 }
 
 static void gs_usb_out_work_handler(struct k_work *work)
@@ -1275,15 +1284,17 @@ static void gs_usb_rx_thread(void *p1, void *p2, void *p3)
 
 		LOG_HEXDUMP_DBG(buf->data, buf->len, "RX host frame");
 
+		/* Keep the next IN transfers queued, so the USB host never has to wait for them */
+		k_sem_take(&data->in_sem, K_FOREVER);
+
 		err = usbd_ep_enqueue(config->c_data, buf);
 		if (err != 0) {
 			bi = udc_get_buf_info(buf);
 			LOG_ERR("failed to enqueue buffer for ep 0x%02x (err %d)", bi->ep, err);
 			net_buf_unref(buf);
+			k_sem_give(&data->in_sem);
 			continue;
 		}
-
-		k_sem_take(&data->in_sem, K_FOREVER);
 
 		if ((can_id & GS_USB_CAN_ID_FLAG_ERR) != 0U) {
 			/* Only indicate actual RX/TX activity, not error frames */
@@ -1455,6 +1466,12 @@ static int gs_usb_request(struct usbd_class_data *const c_data, struct net_buf *
 			LOG_ERR("request failed for ep 0x%02x (err %d)", bi->ep, err);
 		}
 
+		if (bi->ep == gs_usb_get_bulk_in_ep_addr(c_data)) {
+			k_sem_give(&data->in_sem);
+		} else {
+			atomic_dec(&data->out_queued[USB_EP_GET_IDX(bi->ep)]);
+		}
+
 		net_buf_unref(buf);
 		return 0;
 	}
@@ -1467,6 +1484,8 @@ static int gs_usb_request(struct usbd_class_data *const c_data, struct net_buf *
 #else /* CONFIG_USBD_GS_USB_COMPATIBILITY_MODE */
 	if (bi->ep == gs_usb_get_bulk_out2_ep_addr(c_data)) {
 #endif /* CONFIG_USBD_GS_USB_COMPATIBILITY_MODE */
+		atomic_dec(&data->out_queued[USB_EP_GET_IDX(bi->ep)]);
+
 		if (!atomic_test_bit(&data->state, GS_USB_STATE_CLASS_ENABLED)) {
 			LOG_WRN("class not enabled");
 			net_buf_unref(buf);
@@ -1554,8 +1573,6 @@ static void gs_usb_disable(struct usbd_class_data *const c_data)
 
 	atomic_clear(&data->out_pending);
 	(void)k_work_cancel(&data->out_work);
-
-	k_sem_reset(&data->in_sem);
 
 	LOG_DBG("disabled");
 }
@@ -1748,7 +1765,7 @@ static int gs_usb_preinit(const struct device *dev)
 
 	data->dev = dev;
 
-	k_sem_init(&data->in_sem, 0, 1);
+	k_sem_init(&data->in_sem, CONFIG_USBD_GS_USB_IN_TRANSFERS, CONFIG_USBD_GS_USB_IN_TRANSFERS);
 	k_work_init(&data->out_work, gs_usb_out_work_handler);
 	k_fifo_init(&data->rx_fifo);
 	k_fifo_init(&data->tx_fifo);
